@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Boredom Burner</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0d0d17; color: #e8e8e8; font-family: monospace; overflow: hidden; }
+  #wrap { position: relative; width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  canvas { width: min(100vw, 177.7vh); height: auto; image-rendering: pixelated; background: #1b1b29; cursor: crosshair; }
+  #topbar { position: absolute; top: 0; left: 0; right: 0; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+    padding: 5px 8px; background: rgba(0,0,0,0.65); font-size: 12px; z-index: 4; }
+  #topbar b { color: #ffd23f; }
+  #topbar .spacer { flex: 1; }
+  button { font-family: monospace; font-size: 11px; background: #1b1b29; color: #ffd23f; border: 2px solid #ff9f1c;
+    padding: 4px 8px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #2d2d44; }
+  button:disabled { opacity: 0.35; cursor: default; }
+  #panel { display: none; position: absolute; right: 8px; top: 46px; width: 250px; max-height: 82%; overflow-y: auto;
+    background: rgba(13,13,23,0.96); border: 2px solid #ff9f1c; padding: 8px; z-index: 5; font-size: 12px; }
+  #panel h2 { margin: 4px 0 8px; color: #ff9f1c; font-size: 14px; }
+  #panel .item { display: block; width: 100%; text-align: left; margin: 4px 0; padding: 6px; border: 1px solid #3a3a55;
+    background: #16162a; color: #e8e8e8; }
+  #panel .item small { color: #9a9ab0; }
+  #panel .item .cost { color: #ffd23f; }
+  #panel .item.got { border-color: #7bed9f; }
+  #toasts { position: absolute; top: 48px; left: 50%; transform: translateX(-50%); z-index: 6; pointer-events: none; }
+  .toast { background: rgba(13,13,23,0.95); border: 2px solid #ffd23f; color: #ffd23f; padding: 6px 12px; margin: 4px;
+    font-size: 12px; animation: fade 3.5s forwards; white-space: nowrap; }
+  @keyframes fade { 0% { opacity: 0; } 10% { opacity: 1; } 80% { opacity: 1; } 100% { opacity: 0; } }
+  #hint { position: absolute; bottom: 6px; left: 0; right: 0; text-align: center; font-size: 11px; color: #7a7a90; z-index: 3; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="topbar">
+    <span>SCRAP <b id="hud-scrap">0</b></span>
+    <span>EMBERS <b id="hud-embers">0</b></span>
+    <span>BURNED <b id="hud-burned">0</b></span>
+    <span>POWER <b id="hud-mult">x1.00</b></span>
+    <span class="spacer"></span>
+    <button data-panel="upgrades">Upgrades</button>
+    <button data-panel="skins">Skins</button>
+    <button data-panel="ach">Awards</button>
+    <button data-panel="prestige">Ashension</button>
+  </div>
+  <div id="panel"></div>
+  <div id="toasts"></div>
+  <div id="hint">WASD / arrows move &middot; mouse aim &middot; hold CLICK or SPACE to burn &middot; enemies that touch you steal scrap!</div>
+</div>
+<script>
+(() => {
+'use strict';
+const W = 480, H = 270;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = W; canvas.height = H;
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clone = o => JSON.parse(JSON.stringify(o));
+
+const DEFAULT_STATE = { scrap: 0, lifetimeScrap: 0, runScrap: 0, embers: 0, burned: 0, prestiges: 0, critKills: 0,
+  upgrades: { damage: 0, pressure: 0, tank: 0, valve: 0, boots: 0, core: 0 },
+  skin: 'classic', skins: ['classic'], ach: {} };
+let S = load();
+function load() {
+  try {
+    const raw = localStorage.getItem('boredom_burner_v1');
+    if (!raw) return clone(DEFAULT_STATE);
+    return Object.assign(clone(DEFAULT_STATE), JSON.parse(raw));
+  } catch (e) { return clone(DEFAULT_STATE); }
+}
+function save() { try { localStorage.setItem('boredom_burner_v1', JSON.stringify(S)); } catch (e) {} }
+setInterval(save, 5000);
+window.addEventListener('beforeunload', save);
+
+const UPGRADES = [
+  { id: 'damage', name: 'Nozzle Damage', desc: '+1.5 base flame DPS', base: 10 },
+  { id: 'pressure', name: 'Pressure', desc: '+6 flame range', base: 25 },
+  { id: 'tank', name: 'Fuel Tank', desc: '+40% max fuel', base: 20 },
+  { id: 'valve', name: 'Refill Valve', desc: '+40% refill rate', base: 20 },
+  { id: 'boots', name: 'Boot Servos', desc: '+10% move speed', base: 15 },
+  { id: 'core', name: 'Pyro Core', desc: '+3% crit chance (x10 dmg)', base: 50 },
+];
+const costOf = u => Math.floor(u.base * Math.pow(1.55, S.upgrades[u.id]));
+
+const achCount = () => Object.keys(S.ach).length;
+const mult = () => (1 + 0.05 * S.embers) * (1 + 0.02 * achCount());
+const dps = () => (2 + S.upgrades.damage * 1.5) * mult();
+const rangePx = () => 55 + S.upgrades.pressure * 6;
+const tankMax = () => 100 * (1 + 0.4 * S.upgrades.tank);
+const refillRate = () => 20 * (1 + 0.4 * S.upgrades.valve);
+const moveSpeed = () => 60 * (1 + 0.1 * S.upgrades.boots);
+const critChance = () => Math.min(0.5, 0.03 * S.upgrades.core);
+const scrapMult = () => 1 + 0.05 * S.embers;
+
+const SKINS = [
+  { id: 'classic', name: 'Classic Pyro', colors: ['#fff3b0', '#ffd23f', '#ff9f1c', '#e4572e'], unlock: () => true, req: 'Default' },
+  { id: 'toxic', name: 'Toxic Waste', colors: ['#eaffb0', '#b5ff5c', '#4dff88', '#0f9d58'], unlock: () => S.burned >= 500, req: 'Burn 500 enemies' },
+  { id: 'cryo', name: 'Cryo Burn', colors: ['#e0f7ff', '#9be7ff', '#4fc3f7', '#2979ff'], unlock: () => S.lifetimeScrap >= 10000, req: 'Earn 10k lifetime scrap' },
+  { id: 'void', name: 'Void Flame', colors: ['#f3e5ff', '#d0a8ff', '#9c4dff', '#5e17eb'], unlock: () => S.prestiges >= 1, req: 'Ashend once' },
+  { id: 'rainbow', name: 'Rainbow Road', colors: null, unlock: () => S.burned >= 5000, req: 'Burn 5,000 enemies' },
+  { id: 'gold', name: 'Gold Plated', colors: ['#fffde7', '#fff176', '#ffd54f', '#ff8f00'], unlock: () => S.lifetimeScrap >= 1000000, req: 'Earn 1M lifetime scrap' },
+];
+
+const ACHS = [
+  { id: 'first', name: 'First Blood', desc: 'Burn your first enemy', check: () => S.burned >= 1 },
+  { id: 'b100', name: 'Janitor', desc: 'Burn 100 enemies', check: () => S.burned >= 100 },
+  { id: 'b1000', name: 'Inferno', desc: 'Burn 1,000 enemies', check: () => S.burned >= 1000 },
+  { id: 'b5000', name: 'Firestarter', desc: 'Burn 5,000 enemies', check: () => S.burned >= 5000 },
+  { id: 's10k', name: 'Scrap Hoard', desc: 'Earn 10,000 lifetime scrap', check: () => S.lifetimeScrap >= 10000 },
+  { id: 's100k', name: 'Scrap Tycoon', desc: 'Earn 100,000 lifetime scrap', check: () => S.lifetimeScrap >= 100000 },
+  { id: 'hoard', name: 'Hoarder', desc: 'Hold 10,000 scrap at once', check: () => S.scrap >= 10000 },
+  { id: 'lvl10', name: 'Maxed Out', desc: 'Any upgrade to level 10', check: () => Object.values(S.upgrades).some(v => v >= 10) },
+  { id: 'all5', name: 'Fully Loaded', desc: 'All upgrades at level 5+', check: () => Object.values(S.upgrades).every(v => v >= 5) },
+  { id: 'crit50', name: 'Critical Mass', desc: 'Score 50 crit kills', check: () => S.critKills >= 50 },
+  { id: 'ash1', name: 'Ashender', desc: 'Ashend once', check: () => S.prestiges >= 1 },
+  { id: 'ember10', name: 'Ember Lord', desc: 'Hold 10 embers', check: () => S.embers >= 10 },
+  { id: 'skins3', name: 'Dress for Success', desc: 'Unlock 3 flamethrower skins', check: () => S.skins.length >= 3 },
+  { id: 'rich', name: 'Burning Rich', desc: 'Earn 1M lifetime scrap', check: () => S.lifetimeScrap >= 1000000 },
+];
+
+const ENEMY_TYPES = {
+  grunt: { hp: 3, speed: 18, r: 4, scrap: 1, color: '#e4572e' },
+  runner: { hp: 2, speed: 36, r: 3, scrap: 1, color: '#ffd23f' },
+  tank: { hp: 18, speed: 10, r: 6, scrap: 4, color: '#8d99ae' },
+  gold: { hp: 6, speed: 24, r: 4, scrap: 25, color: '#ffd700' },
+};
+
+const player = { x: W / 2, y: H / 2, aim: 0, fuel: tankMax(), refillDelay: 0 };
+let enemies = [], particles = [], texts = [], scorches = [];
+const ambient = [], groundDots = [];
+for (let i = 0; i < 24; i++) ambient.push({ x: rnd(0, W), y: rnd(0, H), s: rnd(0.2, 0.7) });
+for (let i = 0; i < 250; i++) groundDots.push({ x: (Math.random() * W) | 0, y: (Math.random() * H) | 0 });
+let shake = 0, spawnTimer = 1, spraying = false;
+const keys = {};
+const mouse = { x: W / 2, y: H / 2 - 40, down: false };
+
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === ' ' || e.key.startsWith('Arrow')) e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+function mousePos(e) {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) / r.width * W;
+  mouse.y = (e.clientY - r.top) / r.height * H;
+}
+canvas.addEventListener('mousemove', mousePos);
+canvas.addEventListener('mousedown', e => { mousePos(e); mouse.down = true; });
+window.addEventListener('mouseup', () => { mouse.down = false; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('touchstart', e => { mousePos(e.touches[0]); mouse.down = true; e.preventDefault(); }, { passive: false });
+canvas.addEventListener('touchmove', e => { mousePos(e.touches[0]); e.preventDefault(); }, { passive: false });
+window.addEventListener('touchend', () => { mouse.down = false; });
+
+function toast(msg) {
+  const d = document.createElement('div');
+  d.className = 'toast';
+  d.textContent = msg;
+  $('toasts').appendChild(d);
+  setTimeout(() => d.remove(), 3500);
+}
+
+function spawnEnemy() {
+  const edge = (Math.random() * 4) | 0;
+  let x, y;
+  if (edge === 0) { x = rnd(0, W); y = -6; }
+  else if (edge === 1) { x = W + 6; y = rnd(0, H); }
+  else if (edge === 2) { x = rnd(0, W); y = H + 6; }
+  else { x = -6; y = rnd(0, H); }
+  let type;
+  if (Math.random() < 0.03) type = 'gold';
+  else if (S.burned >= 200 && Math.random() < 0.25) type = 'tank';
+  else if (S.burned >= 50 && Math.random() < 0.4) type = 'runner';
+  else type = 'grunt';
+  const t = ENEMY_TYPES[type];
+  const hp = t.hp * (1 + 0.25 * S.prestiges);
+  enemies.push({ x, y, type, hp, maxHp: hp, speed: t.speed, r: t.r, scrap: t.scrap, color: t.color,
+    burn: 0, crit: false, state: 'chase', flee: 0 });
+}
+
+function killEnemy(e) {
+  const gain = Math.max(1, Math.round(e.scrap * scrapMult() * (e.crit ? 10 : 1)));
+  S.scrap += gain; S.lifetimeScrap += gain; S.runScrap += gain; S.burned++;
+  if (e.crit) S.critKills++;
+  texts.push({ x: e.x, y: e.y - 6, t: '+' + gain, life: 1, color: e.crit ? '#ffd700' : '#e8e8e8' });
+  for (let i = 0; i < 10; i++)
+    particles.push({ x: e.x, y: e.y, vx: rnd(-40, 40), vy: rnd(-40, 40), life: rnd(0.2, 0.5), max: 0.5, kind: 'spark', color: e.color });
+  scorches.push({ x: e.x, y: e.y, r: rnd(3, 6), a: 0.5 });
+  if (scorches.length > 80) scorches.shift();
+  shake = Math.min(3, shake + 0.6);
+}
+
+function checkUnlocks() {
+  for (const s of SKINS) {
+    if (!S.skins.includes(s.id) && s.unlock()) {
+      S.skins.push(s.id);
+      toast('Skin unlocked: ' + s.name);
+      save();
+    }
+  }
+  for (const a of ACHS) {
+    if (!S.ach[a.id] && a.check()) {
+      S.ach[a.id] = true;
+      toast('Achievement: ' + a.name);
+      save();
+    }
+  }
+}
+
+function update(dt) {
+  let dx = 0, dy = 0;
+  if (keys['a'] || keys['arrowleft']) dx--;
+  if (keys['d'] || keys['arrowright']) dx++;
+  if (keys['w'] || keys['arrowup']) dy--;
+  if (keys['s'] || keys['arrowdown']) dy++;
+  if (dx || dy) {
+    const l = Math.hypot(dx, dy);
+    player.x = clamp(player.x + dx / l * moveSpeed() * dt, 6, W - 6);
+    player.y = clamp(player.y + dy / l * moveSpeed() * dt, 6, H - 6);
+  }
+  player.aim = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  spraying = (mouse.down || keys[' ']) && player.fuel > 0;
+  if (spraying) {
+    player.fuel = Math.max(0, player.fuel - 18 * dt);
+    player.refillDelay = 0.6;
+    const tipX = player.x + Math.cos(player.aim) * 8, tipY = player.y + Math.sin(player.aim) * 8;
+    for (let i = 0; i < 3; i++) {
+      const a = player.aim + rnd(-0.38, 0.38), sp = rnd(90, 150);
+      particles.push({ x: tipX, y: tipY, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rnd(0.3, 0.5), max: 0.5, kind: 'flame' });
+    }
+  } else {
+    player.refillDelay -= dt;
+    if (player.refillDelay <= 0) player.fuel = Math.min(tankMax(), player.fuel + refillRate() * dt);
+  }
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    if (p.kind === 'flame') { p.vx *= 0.96; p.vy *= 0.96; } else { p.vy += 40 * dt; }
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  const rng = rangePx();
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    const e = enemies[i];
+    e.burn = Math.max(0, e.burn - dt);
+    const ex = player.x - e.x, ey = player.y - e.y, dist = Math.hypot(ex, ey) || 1;
+    if (e.state === 'flee') {
+      e.flee -= dt;
+      e.x -= ex / dist * e.speed * 2 * dt;
+      e.y -= ey / dist * e.speed * 2 * dt;
+      if (e.flee <= 0) enemies.splice(i, 1);
+      continue;
+    }
+    if (spraying && dist < rng + e.r) {
+      const ang = Math.atan2(ey, ex);
+      let diff = Math.abs(ang - player.aim);
+      if (diff > Math.PI) diff = 2 * Math.PI - diff;
+      if (diff < 0.38) {
+        if (e.burn <= 0 && Math.random() < critChance()) e.crit = true;
+        e.hp -= dps() * dt * (e.crit ? 10 : 1);
+        e.burn = 0.25;
+        if (e.hp <= 0) { killEnemy(e); enemies.splice(i, 1); continue; }
+      }
+    }
+    if (dist < e.r + 5) {
+      const amt = Math.min(S.scrap, 4 + e.scrap * 2);
+      S.scrap -= amt;
+      texts.push({ x: e.x, y: e.y - 6, t: amt > 0 ? '-' + amt : 'nice try', life: 1, color: '#ff6b6b' });
+      e.state = 'flee'; e.flee = 3;
+      continue;
+    }
+    e.x += ex / dist * e.speed * dt;
+    e.y += ey / dist * e.speed * dt;
+  }
+  for (let i = texts.length - 1; i >= 0; i--) {
+    const t = texts[i];
+    t.life -= dt; t.y -= 12 * dt;
+    if (t.life <= 0) texts.splice(i, 1);
+  }
+  for (const a of ambient) {
+    a.y -= a.s * 6 * dt;
+    if (a.y < -2) { a.y = H + 2; a.x = rnd(0, W); }
+  }
+  shake = Math.max(0, shake - dt * 4);
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    if (enemies.length < 40) spawnEnemy();
+    spawnTimer = Math.max(0.25, 1.2 - S.burned * 0.0005);
+  }
+  checkUnlocks();
+}
+
+function drawEnemy(e) {
+  const x = e.x | 0, y = e.y | 0, r = e.r;
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.fillRect(x - r, y + r - 1, r * 2, 2);
+  ctx.fillStyle = e.burn > 0 ? '#ff9f1c' : e.color;
+  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  ctx.fillStyle = '#1b1b29';
+  ctx.fillRect(x - r + 1, y - 1, 1, 1);
+  ctx.fillRect(x + r - 2, y - 1, 1, 1);
+  if (e.crit) { ctx.fillStyle = '#ffd700'; ctx.fillRect(x - r, y - r - 2, 1, 1); }
+  if (e.hp < e.maxHp) {
+    ctx.fillStyle = '#401010';
+    ctx.fillRect(x - r, y - r - 3, r * 2, 1);
+    ctx.fillStyle = '#7bed9f';
+    ctx.fillRect(x - r, y - r - 3, r * 2 * clamp(e.hp / e.maxHp, 0, 1), 1);
+  }
+  if (e.burn > 0) { ctx.fillStyle = '#ffd23f'; ctx.fillRect(x - 1, y - r - 2, 2, 1); }
+}
+
+function drawPlayer() {
+  const x = player.x | 0, y = player.y | 0;
+  const dx = Math.cos(player.aim), dy = Math.sin(player.aim);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(x - 4, y + 5, 8, 2);
+  ctx.fillStyle = '#2d3436';
+  ctx.fillRect((x - 4 - dx * 3) | 0, (y - 4 - dy * 3) | 0, 5, 8);
+  ctx.fillStyle = '#0984e3';
+  ctx.fillRect(x - 3, y - 3, 7, 7);
+  ctx.fillStyle = '#f7d7b5';
+  ctx.fillRect((x + dx * 2 - 1) | 0, (y + dy * 2 - 2) | 0, 3, 3);
+  ctx.strokeStyle = '#636e72';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + dx * 8, y + dy * 8);
+  ctx.stroke();
+  if (spraying) {
+    ctx.fillStyle = '#fff3b0';
+    ctx.fillRect((x + dx * 8 - 1) | 0, (y + dy * 8 - 1) | 0, 2, 2);
+  }
+}
+
+function drawParticle(p) {
+  const t = clamp(p.life / p.max, 0, 1);
+  if (p.kind === 'spark') {
+    ctx.globalAlpha = t;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x | 0, p.y | 0, 1, 1);
+    ctx.globalAlpha = 1;
+    return;
+  }
+  const s = SKINS.find(k => k.id === S.skin) || SKINS[0];
+  let c;
+  if (s.id === 'rainbow') c = 'hsl(' + ((p.x * 4 + p.y * 3 + performance.now() * 0.05) % 360) + ',100%,65%)';
+  else c = s.colors[clamp(((1 - t) * s.colors.length) | 0, 0, s.colors.length - 1)];
+  ctx.fillStyle = c;
+  const sz = t > 0.6 ? 2 : 1;
+  ctx.fillRect(p.x | 0, p.y | 0, sz, sz);
+}
+
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
+  ctx.fillStyle = '#1b1b29';
+  ctx.fillRect(-4, -4, W + 8, H + 8);
+  ctx.fillStyle = '#22223a';
+  for (const d of groundDots) ctx.fillRect(d.x, d.y, 1, 1);
+  for (const s of scorches) {
+    ctx.fillStyle = 'rgba(0,0,0,' + s.a + ')';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, 7);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,160,60,0.35)';
+  for (const a of ambient) ctx.fillRect(a.x | 0, a.y | 0, 1, 1);
+  for (const e of enemies) drawEnemy(e);
+  drawPlayer();
+  for (const p of particles) drawParticle(p);
+  ctx.font = '6px monospace';
+  ctx.textAlign = 'center';
+  for (const t of texts) {
+    ctx.globalAlpha = Math.min(1, t.life * 2);
+    ctx.fillStyle = t.color;
+    ctx.fillText(t.t, t.x | 0, t.y | 0);
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+  const fw = 24;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(player.x - fw / 2 - 1, player.y - 13, fw + 2, 4);
+  ctx.fillStyle = player.fuel > 20 ? '#ff9f1c' : '#ff4d4d';
+  ctx.fillRect(player.x - fw / 2, player.y - 12, fw * (player.fuel / tankMax()), 2);
+}
+
+let panel = null;
+function togglePanel(name) { panel = panel === name ? null : name; renderPanel(); }
+document.querySelectorAll('#topbar button').forEach(b => { b.onclick = () => togglePanel(b.dataset.panel); });
+
+function emberGain() { return Math.floor(Math.sqrt(S.runScrap / 10000)); }
+
+function doPrestige() {
+  const g = emberGain();
+  if (g < 1) return;
+  if (!confirm('Ashend? Reset scrap, upgrades and this run\'s scrap for +' + g + ' embers. Skins & achievements stay.')) return;
+  S.embers += g; S.prestiges++; S.scrap = 0; S.runScrap = 0;
+  for (const k in S.upgrades) S.upgrades[k] = 0;
+  enemies = [];
+  player.fuel = tankMax();
+  save(); renderPanel(); updateHUD();
+  toast('ASHENDED! +' + g + ' embers');
+}
+
+function renderPanel() {
+  const el = $('panel');
+  if (!panel) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  let html = '';
+  if (panel === 'upgrades') {
+    html = '<h2>Upgrades</h2>';
+    for (const u of UPGRADES) {
+      const lvl = S.upgrades[u.id], c = costOf(u);
+      html += '<button class="item" data-act="buy" data-id="' + u.id + '"' + (S.scrap < c ? ' disabled' : '') + '>' +
+        '<b>' + u.name + '</b> Lv.' + lvl + '<br><small>' + u.desc + '</small><br><span class="cost">' + c + ' scrap</span></button>';
+    }
+  } else if (panel === 'skins') {
+    html = '<h2>Flamethrower Skins</h2>';
+    for (const s of SKINS) {
+      const unlocked = S.skins.includes(s.id), equipped = S.skin === s.id;
+      html += '<div class="item"><b>' + s.name + '</b><br><small>' +
+        (unlocked ? (equipped ? 'Equipped' : s.req) : '\uD83D\uDD12 ' + s.req) + '</small><br>';
+      if (unlocked && !equipped) html += '<button data-act="equip" data-id="' + s.id + '">Equip</button>';
+      html += '</div>';
+    }
+  } else if (panel === 'ach') {
+    html = '<h2>Achievements</h2><p><small>Each unlocked award gives +2% damage.</small></p>';
+    for (const a of ACHS) {
+      const got = !!S.ach[a.id];
+      html += '<div class="item' + (got ? ' got' : '') + '">' + (got ? '\u2705' : '\uD83D\uDD12') + ' <b>' + a.name +
+        '</b><br><small>' + a.desc + '</small></div>';
+    }
+  } else if (panel === 'prestige') {
+    const g = emberGain();
+    html = '<h2>Ashension</h2><p>Burn <b>' + Math.floor(S.runScrap).toLocaleString() +
+      '</b> scrap this run.<br>Each ember: <b>+5%</b> damage &amp; scrap forever.<br>' +
+      'Ashending resets scrap, upgrades and this run\'s scrap. Skins &amp; awards stay.</p>' +
+      '<p>Embers gained: <b>+' + g + '</b></p>' +
+      '<button data-act="ashend"' + (g < 1 ? ' disabled' : '') + '>ASHEND</button>';
+  }
+  el.innerHTML = html;
+}
+
+$('panel').addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b || b.disabled) return;
+  const act = b.dataset.act, id = b.dataset.id;
+  if (act === 'buy') {
+    const u = UPGRADES.find(x => x.id === id);
+    const c = costOf(u);
+    if (S.scrap >= c) { S.scrap -= c; S.upgrades[id]++; save(); renderPanel(); updateHUD(); }
+  } else if (act === 'equip') {
+    if (S.skins.includes(id)) { S.skin = id; save(); renderPanel(); }
+  } else if (act === 'ashend') {
+    doPrestige();
+  }
+});
+
+function updateHUD() {
+  $('hud-scrap').textContent = Math.floor(S.scrap).toLocaleString();
+  $('hud-embers').textContent = S.embers;
+  $('hud-burned').textContent = S.burned.toLocaleString();
+  $('hud-mult').textContent = 'x' + mult().toFixed(2);
+}
+setInterval(updateHUD, 200);
+setInterval(() => { if (panel) renderPanel(); }, 1000);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+updateHUD();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
